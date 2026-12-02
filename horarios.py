@@ -3,11 +3,15 @@ import argparse
 import csv
 import io
 import json
+import sqlite3
+import tempfile
+import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import urlopen
 from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 from shutil import copyfileobj
 
 SOURCES = {
@@ -97,31 +101,110 @@ def build(key, archive, output, days):
         return sorted(patterns)
 
 
+def sync(conn, key, directory, synced_at):
+    stops = (directory / 'stops.json').read_text(encoding='utf-8')
+    entries = sorted(directory.glob('????????.json'))
+    if not entries:
+        raise ValueError('El proveedor no publicó servicios en la ventana de consulta')
+    with conn:
+        row = conn.execute('INSERT INTO snapshot(source, synced_at, stops) VALUES (?, ?, ?)',
+                           (key, synced_at, stops))
+        snapshot = row.lastrowid
+        first, last = entries[0].stem, entries[-1].stem
+        conn.execute('DELETE FROM calendar WHERE source=? AND day BETWEEN ? AND ?', (key, first, last))
+        for entry in entries:
+            conn.execute('INSERT INTO calendar VALUES (?, ?, ?, ?)',
+                         (key, entry.stem, snapshot, zlib.compress(entry.read_bytes())))
+        conn.execute('DELETE FROM snapshot WHERE id NOT IN (SELECT DISTINCT snapshot FROM calendar)')
+
+
+def publish(conn, output, days, failed):
+    output.mkdir(parents=True, exist_ok=True)
+    desired = {date.strftime('%Y%m%d'): date for date in days}
+    manifest = {}
+    for key, (_, name) in SOURCES.items():
+        directory = output / key
+        directory.mkdir(exist_ok=True)
+        rows = list(conn.execute(
+            """SELECT day, snapshot, payload FROM calendar WHERE source=? AND day BETWEEN ? AND ?
+               ORDER BY day""", (key, min(desired), max(desired))))
+        known = {day: (snapshot, payload) for day, snapshot, payload in rows}
+        info = manifest[key] = {'name': name, 'days': [], 'estimates': {}, 'stations': {}, 'lastImportFailed': key in failed}
+        if not rows:
+            continue
+        end = rows[-1][0]
+        weekday_samples = {}
+        cutoff = datetime.strptime(end, '%Y%m%d').date() - timedelta(days=13)
+        for day in known:
+            if desired[day] >= cutoff:
+                weekday_samples[desired[day].weekday()] = day
+        published = {}
+        for day, date in desired.items():
+            reference = day if day in known else weekday_samples.get(date.weekday()) if day > end else None
+            if reference is None:
+                continue
+            snapshot, payload = known[reference]
+            if reference == day:
+                (directory / (day + '.json')).write_bytes(zlib.decompress(payload))
+            else:
+                info['estimates'][day] = reference
+            info['days'].append(day)
+            info['stations'][day] = str(snapshot)
+            if snapshot not in published:
+                updated, stops = conn.execute('SELECT synced_at, stops FROM snapshot WHERE id=?', (snapshot,)).fetchone()
+                (directory / ('stops-' + str(snapshot) + '.json')).write_text(stops, encoding='utf-8')
+                published[snapshot] = updated
+        info['updated'] = max(published.values())
+        info['publishedThrough'] = end
+        baseline_start = days[2]
+        baseline_end = baseline_start + timedelta(days=13)
+        info['baseline'] = [day for day in known if baseline_start <= desired[day] <= baseline_end]
+    if all(not item['days'] for item in manifest.values()):
+        raise SystemExit('Sin datos de origen y sin copia válida. Se conserva la publicación anterior.')
+    write_json(output / 'index.json', manifest)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--archives', type=Path, default=Path('/tmp/viajeros-feeds'))
     parser.add_argument('--output', type=Path, default=Path('horarios'))
-    parser.add_argument('--days', type=int, default=60)
+    parser.add_argument('--database', type=Path, default=Path('viajeros.sqlite'))
+    parser.add_argument('--days', type=int, default=92)
     parser.add_argument('--offline', action='store_true')
+    parser.add_argument('--reuse', action='store_true', help='Publica la copia existente sin descargar')
     args = parser.parse_args()
     args.archives.mkdir(parents=True, exist_ok=True)
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(ZoneInfo('Europe/Madrid')).date()
     days = [today + timedelta(days=i) for i in range(-2, args.days + 1)]
-    manifest = {}
-    for key, (url, name) in SOURCES.items():
-        archive = args.archives / (key + '.zip')
-        try:
-            if not args.offline:
-                with urlopen(url, timeout=60) as response, archive.open('wb') as destination:
-                    copyfileobj(response, destination)
-            manifest[key] = {'name': name, 'days': build(key, archive, args.output, days)}
-            print(key, len(manifest[key]['days']), 'days')
-        except Exception as error:
-            print(key, type(error).__name__, str(error))
-            manifest[key] = {'name': name, 'days': [], 'unavailable': True}
-    if all(not item['days'] for item in manifest.values()):
-        raise SystemExit('No timetables generated')
-    write_json(args.output / 'index.json', manifest)
+    conn = sqlite3.connect(args.database)
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS snapshot(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, synced_at TEXT NOT NULL, stops TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS calendar(
+            source TEXT NOT NULL, day TEXT NOT NULL, snapshot INTEGER NOT NULL REFERENCES snapshot(id),
+            payload BLOB NOT NULL, PRIMARY KEY(source, day)) WITHOUT ROWID;
+        PRAGMA foreign_keys=ON;
+    """)
+    synced_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    failed = set()
+    if not args.reuse:
+        for key, (url, _) in SOURCES.items():
+            archive = args.archives / (key + '.zip')
+            try:
+                if not args.offline:
+                    with urlopen(url, timeout=60) as response, archive.open('wb') as destination:
+                        copyfileobj(response, destination)
+                with tempfile.TemporaryDirectory() as work:
+                    directory = Path(work)
+                    days_saved = build(key, archive, directory, days)
+                    sync(conn, key, directory / key, synced_at)
+                    print(key, len(days_saved), days_saved[0], days_saved[-1])
+            except Exception as error:
+                print(key, type(error).__name__, str(error))
+                failed.add(key)
+    publish(conn, args.output, days, failed)
+    conn.execute('VACUUM')
+    conn.close()
 
 
 if __name__ == '__main__':
